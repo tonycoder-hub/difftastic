@@ -750,7 +750,11 @@ fn split_atom_words(
     let word_diffs = lcs_diff::slice(&content_parts, &other_parts);
 
     if !has_common_words(&word_diffs) {
-        return pos
+        // Nothing to align word-by-word, so highlight the whole atom.
+        // Skip a zero-width span at either end. The word-splitting
+        // path below still needs that leading span: `pos[0]` is the
+        // anchor for byte offsets into `content`.
+        return filter_empty_ends(pos)
             .iter()
             .map(|line| MatchedPos {
                 kind: MatchKind::Novel {
@@ -875,7 +879,13 @@ impl MatchedPos {
         // or end. We still want empty positions in the middle of
         // multiline atoms, as a multiline string literal may include
         // empty lines.
-        let pos = filter_empty_ends(pos);
+        //
+        // Word highlighting is the exception. A leading newline is a
+        // zero-width span, but the atom content still begins with
+        // that newline. `split_atom_words` measures byte offsets from
+        // `pos[0]`, so dropping the span shifts every word onto the
+        // following line (issue #865).
+        let filtered_pos = filter_empty_ends(pos);
 
         match ck {
             ReplacedComment(this, opposite) | ReplacedString(this, opposite) => {
@@ -902,7 +912,7 @@ impl MatchedPos {
                     AtomKind::Comment
                 };
 
-                split_atom_words(this_content, &pos, opposite_content, opposite_pos, kind)
+                split_atom_words(this_content, pos, opposite_content, opposite_pos, kind)
             }
             Unchanged(opposite) => {
                 let opposite_pos = match opposite {
@@ -923,13 +933,13 @@ impl MatchedPos {
                 let opposite_pos_len = opposite_pos.len();
                 let kind = MatchKind::UnchangedToken {
                     highlight,
-                    self_pos: pos.to_vec(),
+                    self_pos: filtered_pos.to_vec(),
                     opposite_pos,
                 };
 
                 // Create a MatchedPos for every line that `pos` covers.
                 let mut mps = vec![];
-                for line_pos in &pos {
+                for line_pos in &filtered_pos {
                     mps.push(Self {
                         kind: kind.clone(),
                         pos: *line_pos,
@@ -949,11 +959,11 @@ impl MatchedPos {
                 let kind = MatchKind::Novel { highlight };
                 // Create a MatchedPos for every line that `pos` covers.
                 let mut mps = vec![];
-                for line_pos in &pos {
+                for line_pos in &filtered_pos {
                     // Don't create a MatchedPos for entirely empty positions. This
                     // occurs when we have lists with empty open/close
                     // delimiter positions, such as the top-level list of syntax items.
-                    if pos.len() == 1 && line_pos.start_col == line_pos.end_col {
+                    if filtered_pos.len() == 1 && line_pos.start_col == line_pos.end_col {
                         continue;
                     }
 
@@ -1400,6 +1410,87 @@ mod tests {
                     }
                 }
             ],
+        );
+    }
+
+    /// A multiline atom that starts with a newline has a zero-width span
+    /// for that newline. Word offsets are into the whole content, so the
+    /// novel words must stay on their own line.
+    ///
+    /// Regression test for https://github.com/Wilfred/difftastic/issues/865.
+    #[test]
+    fn test_leading_newline_keeps_word_positions_on_their_line() {
+        let lhs_pos = vec![
+            SingleLineSpan {
+                line: 0.into(),
+                start_col: 6,
+                end_col: 6,
+            },
+            SingleLineSpan {
+                line: 1.into(),
+                start_col: 0,
+                end_col: 8,
+            },
+            SingleLineSpan {
+                line: 2.into(),
+                start_col: 0,
+                end_col: 6,
+            },
+        ];
+        let rhs_pos = vec![
+            SingleLineSpan {
+                line: 0.into(),
+                start_col: 6,
+                end_col: 6,
+            },
+            SingleLineSpan {
+                line: 1.into(),
+                start_col: 0,
+                end_col: 8,
+            },
+        ];
+
+        let arena = Arena::new();
+        // "car ê" is 6 bytes: ê is a 2-byte character at columns 4..6.
+        let lhs = Syntax::new_atom(
+            &arena,
+            lhs_pos,
+            "\nAlgo abs\ncar ê".to_owned(),
+            AtomKind::String(StringKind::Text),
+        );
+        let rhs = Syntax::new_atom(
+            &arena,
+            rhs_pos,
+            "\nAlgo abs".to_owned(),
+            AtomKind::String(StringKind::Text),
+        );
+        init_all_info(&[lhs], &[rhs]);
+
+        let mut change_map = ChangeMap::default();
+        change_map.insert(lhs, ChangeKind::ReplacedString(lhs, rhs));
+        change_map.insert(rhs, ChangeKind::ReplacedString(rhs, lhs));
+
+        let lhs_positions = change_positions(&[lhs], &change_map);
+        let novel_words: Vec<_> = lhs_positions
+            .iter()
+            .filter(|mp| matches!(mp.kind, MatchKind::NovelWord { .. }))
+            .map(|mp| mp.pos)
+            .collect();
+
+        assert_eq!(
+            novel_words,
+            vec![
+                SingleLineSpan {
+                    line: 2.into(),
+                    start_col: 0,
+                    end_col: 3,
+                },
+                SingleLineSpan {
+                    line: 2.into(),
+                    start_col: 4,
+                    end_col: 6,
+                },
+            ]
         );
     }
 }

@@ -311,6 +311,26 @@ fn walk_hidden_items() {
     cmd.assert().stdout(predicate_fn);
 }
 
+/// Regression test for https://github.com/Wilfred/difftastic/issues/865.
+///
+/// XML text that starts with a newline was highlighted one line too low.
+/// The shifted column fell inside `ê` and difft panicked.
+#[test]
+fn multiline_text_leading_newline_doesnt_crash() {
+    let mut cmd = get_base_command();
+
+    cmd.arg("--color=always")
+        .arg("--width=180")
+        .arg("sample_files/cli_tests/leading_newline_1.xml")
+        .arg("sample_files/cli_tests/leading_newline_2.xml");
+
+    // `gone` is the removed line. `abcêdef` must still be rendered,
+    // which is the line the old columns crashed on.
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("gone").and(predicate::str::contains("abcêdef")));
+}
+
 #[test]
 fn git_unmerged_files() {
     let mut cmd = get_base_command();
